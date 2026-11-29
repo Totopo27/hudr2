@@ -7312,6 +7312,14 @@ api-keys:
         };
 
         state.snapshot.accounts = vec![acc_tavo, acc_codex];
+        state.snapshot.balances.insert(
+            "tavoclaude".into(),
+            hudr2::quotas::balances::Balance::Estimate {
+                reference: 20.,
+                spent: 2.5,
+                turns: 10,
+            },
+        );
 
         let orch_tavo = OrchestratorProfile {
             name: "fleet-tavo".to_string(),
@@ -7355,7 +7363,7 @@ api-keys:
         assert!(screen.contains("[editar]"));
 
         // Proyección dinámica de tareas restantes: $17.50 / $0.25 = ~70 reqs
-        assert!(screen.contains("sesión: $2.500"));
+        assert!(screen.contains("cuenta: $2.500"));
         assert!(screen.contains("$0.250/req"));
         assert!(screen.contains("70 reqs disp"));
 
@@ -7386,6 +7394,14 @@ api-keys:
         // Ahora simular agotamiento de saldo ($21.00 de gasto superando los $20.00 de presupuesto)
         state.snapshot.agent_session.cost = 21.00;
         state.snapshot.agent_session.turn_count = 84;
+        state.snapshot.balances.insert(
+            "tavoclaude".into(),
+            hudr2::quotas::balances::Balance::Estimate {
+                reference: 20.,
+                spent: 21.,
+                turns: 84,
+            },
+        );
         let render_exhausted = ui::render_screen(&state.snapshot, &state.collapsed_cards, None, 54);
         let screen_exhausted = ui::strip_ansi(&render_exhausted.lines.join("\n"));
 
@@ -7457,12 +7473,103 @@ api-keys:
         let render_out = ui::render_screen(&state.snapshot, &state.collapsed_cards, None, 54);
         let screen = ui::strip_ansi(&render_out.lines.join("\n"));
         assert!(screen.contains("tavoclaude"));
-        assert!(screen.contains("$35.55 disp"));
+        assert!(screen.contains("saldo por confirmar"));
+        assert!(!screen.contains("$35.55 disp"));
         assert!(!screen.contains("sesión: $0.068"));
 
         unsafe {
             std::env::remove_var("HUDR2_CONFIG_PATH");
         }
+    }
+
+    #[test]
+    fn legacy_balance_requests_confirmation_without_publishing_old_balance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("hud.json");
+        let legacy = r#"{"account_budgets":{"sample":{"budget":1.43,"session_id":"A","baseline_cost":0.42}}}"#;
+        std::fs::write(&cfg, legacy).unwrap();
+        let mut st = AppState::with_config(Some(cfg.clone()), None);
+        st.snapshot.accounts.push(hudr2::models::AccountQuota {
+            prefix: "sample".into(),
+            reset_5h: "api-key".into(),
+            auth_file: "config.yaml#sample".into(),
+            ..Default::default()
+        });
+        let screen = ui::strip_ansi(
+            &ui::render_screen(&st.snapshot, &[false; 13], None, 64)
+                .lines
+                .join("\n"),
+        );
+        assert!(screen.contains("por confirmar"), "{screen}");
+        assert!(!screen.contains("$1.43"));
+        st.start_edit_balance("sample");
+        assert_eq!(st.balance_input_buffer, "1.43");
+        assert_eq!(std::fs::read_to_string(cfg).unwrap(), legacy);
+    }
+
+    #[test]
+    fn account_balance_follows_qualified_records_across_sessions_once() {
+        use hudr2::quotas::balances::read_balances;
+        use rusqlite::{Connection, params};
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("usage.db");
+        let cfg = tmp.path().join("config.json");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE session_v2(id TEXT PRIMARY KEY); CREATE TABLE session_message(id INTEGER PRIMARY KEY, session_id TEXT,type TEXT,time_updated INTEGER,data TEXT)").unwrap();
+        let insert = |sid, model: &str, cost, completed, tokens: serde_json::Value| {
+            conn.execute("INSERT INTO session_message(session_id,type,time_updated,data) VALUES(?,'assistant',?,?)",params![sid,completed,json!({"time":{"completed":completed},"model":{"id":model,"providerID":"cliproxy"},"cost":cost,"tokens":tokens}).to_string()]).unwrap();
+        };
+        let save = |budget, at| {
+            std::fs::write(&cfg,json!({"account_budgets":{"tavoclaude":{"budget":budget,"usage_db":db,"confirmed_at_ms":at}}}).to_string()).unwrap()
+        };
+        let check = |expected: f64| {
+            let value = read_balances(&cfg, &db)["tavoclaude"].values().1.unwrap();
+            assert!(
+                (value - expected).abs() < 1e-9,
+                "expected {expected}, got {value}"
+            );
+        };
+        save(1.43, 100);
+        for _ in 0..6 {
+            insert("A", "foreign/claude", 0.1, 101, json!(null));
+        }
+        insert(
+            "A",
+            "tavoclaude/claude-opus-5-5",
+            0.0,
+            102,
+            json!({"input":4,"output":103,"reasoning":65,"cache":{"write":54997}}),
+        );
+        check(1.22122925);
+        // A child may declare its proxy in providerID or in the qualified model route.
+        for (provider, model, cost, expected) in [
+            (Some("cpamc"), "tavoclaude/claude", 0.10, 1.12122925),
+            (None, "cpamc/tavoclaude/claude", 0.01, 1.11122925),
+            (Some("CpAmC"), "CPaMc/tavoclaude/claude", 0.02, 1.09122925),
+            (None, "CLIPROXY/tavoclaude/claude", 0.03, 1.06122925),
+            (Some("other"), "cpamc/tavoclaude/claude", 8.0, 1.06122925),
+            (None, "tavoclaude/claude", 8.0, 1.06122925),
+        ] {
+            let data = json!({"providerID":provider,"modelID":model,"cost":cost,"time":{"completed":102}});
+            conn.execute("INSERT INTO session_message(session_id,type,time_updated,data) VALUES('A-child','assistant',102,?)", [data.to_string()]).unwrap();
+            check(expected);
+        }
+        save(1.15, 102);
+        insert(
+            "A",
+            "tavoclaude/claude-opus-5-5",
+            0.0,
+            103,
+            json!({"input":4,"output":82,"reasoning":26,"cache":{"write":55116}}),
+        );
+        check(0.941683);
+        insert("B", "claude-opus-5-5", 8.0, 104, json!(null));
+        check(0.941683);
+        insert("B-child", "tavoclaude/claude", 0.05, 105, json!(null));
+        insert("B-child-other", "foreign/claude", 1.0, 106, json!(null));
+        check(0.891683);
+        check(0.891683);
     }
 
     #[test]
@@ -11607,6 +11714,16 @@ api-keys:
         save_account_budget(&cfg, "crit-key", Some(10.0), 0.0, None).unwrap();
 
         let mut st = AppState::with_config(Some(cfg), Some("D:/ws-a".to_string()));
+        for (p, reference, spent) in [("work-key", 20., 1.42), ("crit-key", 10., 9.6)] {
+            st.snapshot.balances.insert(
+                p.into(),
+                hudr2::quotas::balances::Balance::Estimate {
+                    reference,
+                    spent,
+                    turns: 2,
+                },
+            );
+        }
         st.snapshot.agent_session = session;
         st.snapshot.panes = panes;
         st.snapshot.accounts = vec![work_acc, crit_acc, unset_acc];

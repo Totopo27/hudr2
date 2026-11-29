@@ -93,10 +93,10 @@
 - **Interactive Balance & Budget:**
   - When budget is set: renders inline health gauge using active theme tokens (`mint` `> 20%`, `amber` `<= 20%`, `coral` `<= 8%`, `text_primary`/`text_dim`/`text_muted`), remaining percentage, remaining dollars (`$XX.XX disp`), and clickable `[editar]` button (`action_type: Some("edit_balance")`).
   - When no budget is set: renders `○ <prefix> [definir saldo]`.
-  - When editing: renders in-place terminal input buffer (`> <prefix> Saldo $: <buf>_ [Enter|Esc]`, compacting prefix/prompt at `< 42` cols so `[Enter|Esc]` stays visible at `36` cols). Typing numbers/dots updates the buffer; pressing `Enter` saves atomically to the active `--config` path (`TelemetrySnapshot::config_path` / `resolve_hudr2_config_path()`) under `account_budgets` with case-insensitive key canonicalization and cross-session / Pi (`session_id: None`, reset on `session_cost < baseline`) tracking; `Esc` cancels.
+  - Editing preserves the reference amount, including legacy values. Enter atomically confirms a checkpoint in the active config; Escape cancels. Old references display `saldo por confirmar`, never an authoritative balance.
 - **Dynamic Task & Quota Projection:**
-  - Evaluates actual runtime telemetry via `is_api_account_active_in_dir` / `api_account_attributed_usage_in_dir`: combines a matching root session and its distinct matching child `subagent_invocations`, or falls back to Herdr panes matching the normalized `project_dir` (`cwd`). Merely configuring an account in an orchestrator profile, foreign-workspace panes, or retaining a prefix in `all_active_prefixes` does not count as use.
-  - When attributable consumption exists: displays row `  sesión: $<cost_since_set> · $<avg_cost>/req · ~<reqs_remaining> reqs disp` using only that account's own root/child/pane cost.
+  - The active glyph still follows the workspace, but monetary values come from the account snapshot across OpenCode sessions in one database. Never add cumulative session or pane totals to these records.
+  - When attributable consumption exists, the account row shows spend since confirmation and a projection from the same set of completed assistant records.
   - When no cost can be attributed, preserves the configured balance and omits session/projection metrics instead of reusing the global root-session cost.
   - Dynamically recalculates and projects remaining requests in real time as turns and tasks complete.
 - **Official Billing Web Console:**

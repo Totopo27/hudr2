@@ -146,23 +146,19 @@ pub async fn refresh_all(app_state: &Arc<RwLock<AppState>>) {
         }
 
         state.snapshot.config_path = state.config_path.clone();
+        state.snapshot.balances = state
+            .config_path
+            .as_deref()
+            .map(|cfg| {
+                quotas::balances::cached_balances(cfg, &crate::paths::resolve_opencode_db_path())
+            })
+            .unwrap_or_default();
 
         // Sincronizar telemetría de costos y balance para cuentas API Key
         for acc in &mut accounts_copy {
             if quotas::is_api_key(acc) {
-                let (cost_to_apply, _) = quotas::api_account_attributed_usage_in_dir(
-                    acc,
-                    &state.snapshot.agent_session,
-                    &state.snapshot.panes,
-                    &state.snapshot.project_dir,
-                );
-                let (budget, rem_balance, rem_pct, cost_since_set) =
-                    quotas::calculate_api_key_balance_at(
-                        &acc.prefix,
-                        cost_to_apply,
-                        state.snapshot.agent_session.session_id.as_deref(),
-                        state.config_path.as_deref(),
-                    );
+                let balance = state.snapshot.balance(&acc.prefix);
+                let (budget, rem_balance, rem_pct, cost_since_set) = balance.values();
                 acc.rem_5h = rem_pct;
                 acc.rem_wk = rem_pct;
                 acc.is_critical = budget.is_some()
@@ -176,9 +172,9 @@ pub async fn refresh_all(app_state: &Arc<RwLock<AppState>>) {
                         p.pace = format!("${:.3}", cost_since_set);
                     } else if p.label.ends_with("Saldo") {
                         p.pace = match rem_balance {
-                            Some(b) if b > 0.0 => format!("${:.2}", b),
+                            Some(b) if b > 0.0 => format!("~${:.2}", b),
                             Some(_) => "[SALDO AGOTADO]".to_string(),
-                            None => "[definir saldo]".to_string(),
+                            None => balance.notice().unwrap_or("[definir saldo]").into(),
                         };
                     }
                 }

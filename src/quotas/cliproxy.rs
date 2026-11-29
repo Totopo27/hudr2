@@ -1054,7 +1054,7 @@ fn register_or_update_api_key_account(
 ) {
     let user_budget = get_user_configured_budget(prefix);
     let saldo_pace = match user_budget {
-        Some(b) => format!("${:.2}", b),
+        Some(_) => "[saldo por confirmar]".to_string(),
         None => "[definir saldo]".to_string(),
     };
     let pools = vec![

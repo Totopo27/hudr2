@@ -60,7 +60,7 @@ Cuando trabajas con agentes como OpenCode o Gentle Shell dentro de una sesión l
 | **Integraciones** | Cliproxy tokens | Porcentaje restante por pool de cuentas, temporizador de reset (`en 4h 59m`) y semáforo dinámico. |
 | **Orquestadores** | Perfiles / sesiones | Estado de orquestadores y subagentes, modelo activo y alertas críticas. |
 | **Cuota de Modelos** | Perfiles + proveedores de cuota | Flota configurada del orquestador activo (orquestador y subagentes asignados) con cuota o saldo real. Las observaciones de runtime no crean filas de inventario adicionales. |
-| **Saldos API** | `hudr2.json` / sesión | Presupuesto, saldo restante y costo atribuido de cuentas API key. |
+| **Saldos API** | `hudr2.json` / mensajes de OpenCode | Saldo estimado por cuenta desde la última confirmación. No es el crédito oficial del proveedor. |
 | **Cambios (Git)** | `.git/HEAD` directo | Líneas agregadas/borradas (`+`/`-`), archivos en staging/worktree y previsualización de diff inline segura. |
 | **Engram** | `engram.db` (SQLite) | Observaciones acumuladas, estado del daemon (`7437`) y último handoff de sesión estructurado. |
 | **Stack · Ecosistema**| CLI probes | Versiones instaladas de `pi`, `hudr2`, `gentle-shell`, `gentle-ai`, `engram` y `herdr`. |
@@ -182,3 +182,8 @@ attach-hudr2.cmd
 - **Caché por `mtime`**: La telemetría de OpenCode, Pi y Git solo lee archivos si su fecha de modificación en disco ha cambiado, evitando lecturas redundantes de I/O.
 - **Cero crates innecesarios (sin `regex`)**: El análisis de modelos y prefijos opera con helpers nativos de `str` en memoria, reduciendo el tamaño del binario y eliminando la compilación en caliente de autómatas finitos.
 - **Escrituras atómicas seguras**: Persistencia de caché y configuraciones protegida con archivos temporales identificados por PID (`.{pid}.tmp`) y renombramiento atómico para evitar corrupción por cierres abruptos o procesos concurrentes.
+### Cómo leer el saldo estimado
+
+En **Saldos API**, pulsa `[editar]`, introduce el crédito que acabas de verificar y confirma con `Enter`. Una referencia anterior al cambio queda **por confirmar**: se conserva su importe para editarlo, pero no se presume vigente. `Esc` cancela; confirmar el campo vacío quita la referencia.
+
+`~$` descuenta solo las respuestas completadas después de la confirmación que identifiquen la cuenta en la base local de OpenCode. Cambiar de sesión o de proyecto en esa base no reinicia el cálculo; los subagentes cuentan por sus propios mensajes. El saldo no incluye uso externo, registros eliminados, Pi ni rutas sin cuenta identificable. Si cambia la base seleccionada, el HUD no combina fuentes: comprueba cuál está activa antes de confirmar de nuevo. Los precios por tokens siguen siendo estimaciones.

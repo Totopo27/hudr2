@@ -1282,39 +1282,33 @@ pub fn render_screen_tabbed(
                     let pfx_clean = format!("{:<width$}", acc.prefix, width = pfx_w);
                     let pfx_disp = format!("{text_primary}{pfx_clean}{RESET}");
                     let left = if is_api {
-                        let (cost_to_apply, _) =
-                            crate::quotas::cliproxy::api_account_attributed_usage_in_dir(
-                                acc,
-                                &snap.agent_session,
-                                &snap.panes,
-                                &snap.project_dir,
-                            );
-                        let (_budget, rem_balance, _, _) =
-                            crate::quotas::cliproxy::calculate_api_key_balance_at(
-                                &acc.prefix,
-                                cost_to_apply,
-                                snap.agent_session.session_id.as_deref(),
-                                snap.config_path.as_deref(),
-                            );
+                        let balance = snap.balance(&acc.prefix);
+                        let (_, rem_balance, _, _) = balance.values();
 
                         match rem_balance {
                             Some(rem) => {
                                 let bar_len = if width < 38 { 2 } else { 3 };
                                 let bar = render_gauge_inline(eff.rem_5h, bar_len, pct_color);
                                 if width < 38 {
-                                    format!("{status_glyph} {pfx_disp} {bar} ${rem:.2}")
+                                    format!("{status_glyph} {pfx_disp} {bar} ~${rem:.2}")
                                 } else {
-                                    format!("{status_glyph} {pfx_disp} {bar} ${rem:.2} disp")
+                                    format!("{status_glyph} {pfx_disp} {bar} ~${rem:.2} disp")
                                 }
                             }
+                            None if balance.notice().is_some() => format!(
+                                "{status_glyph} {pfx_disp} {}",
+                                balance.notice().unwrap_or_default()
+                            ),
                             None => {
-                                if width < 38 {
-                                    format!("{status_glyph} {pfx_disp} ${cost_to_apply:.2}")
-                                } else {
-                                    format!(
-                                        "{status_glyph} {pfx_disp} ${cost_to_apply:.2} sesi\u{00f3}n"
-                                    )
-                                }
+                                // No reference: show session activity, not an available balance.
+                                let (cost, _) = crate::quotas::api_account_attributed_usage_in_dir(
+                                    acc,
+                                    &snap.agent_session,
+                                    &snap.panes,
+                                    &snap.project_dir,
+                                );
+                                let label = if width < 38 { "" } else { " sesión" };
+                                format!("{status_glyph} {pfx_disp} ${cost:.2}{label}")
                             }
                         }
                     } else if is_unknown
@@ -1960,20 +1954,8 @@ pub fn render_screen_tabbed(
                     let right = if let Some(acc) = target_acc {
                         let is_api = crate::quotas::is_api_key(acc);
                         if is_api {
-                            let (session_cost, _) =
-                                crate::quotas::cliproxy::api_account_attributed_usage_in_dir(
-                                    acc,
-                                    &snap.agent_session,
-                                    &snap.panes,
-                                    &snap.project_dir,
-                                );
-                            let (maybe_budget, rem_balance, rem_pct, _cost) =
-                                crate::quotas::cliproxy::calculate_api_key_balance_at(
-                                    &acc.prefix,
-                                    session_cost,
-                                    snap.agent_session.session_id.as_deref(),
-                                    snap.config_path.as_deref(),
-                                );
+                            let balance = snap.balance(&acc.prefix);
+                            let (maybe_budget, rem_balance, rem_pct, _) = balance.values();
                             let pool_color = if maybe_budget.is_some() {
                                 if rem_pct <= 8 {
                                     coral
@@ -1990,12 +1972,15 @@ pub fn render_screen_tabbed(
                                 if rem <= 0.0 || rem_pct <= 8 {
                                     format!("{bar} {BOLD}{coral}[SALDO AGOTADO]{RESET}")
                                 } else if width < 42 {
-                                    format!("{bar} {BOLD}{pool_color}${rem:.2}{RESET}")
+                                    format!("{bar} {BOLD}{pool_color}~${rem:.2}{RESET}")
                                 } else {
-                                    format!("{bar} {BOLD}{pool_color}${rem:.2} disp{RESET}")
+                                    format!("{bar} {BOLD}{pool_color}~${rem:.2} disp{RESET}")
                                 }
                             } else {
-                                format!("{text_dim}[{}]{RESET}", acc.reset_5h)
+                                format!(
+                                    "{text_dim}[{}]{RESET}",
+                                    balance.notice().unwrap_or(&acc.reset_5h)
+                                )
                             }
                         } else {
                             let eff = crate::quotas::evaluate_account_for_sovereign_model(
@@ -2197,30 +2182,17 @@ pub fn render_screen_tabbed(
                     &snap.project_dir,
                 );
 
-                let (session_cost, attributed_turns) =
-                    crate::quotas::cliproxy::api_account_attributed_usage_in_dir(
-                        acc,
-                        &snap.agent_session,
-                        &snap.panes,
-                        &snap.project_dir,
-                    );
+                let balance = snap.balance(&acc.prefix);
+                let (maybe_budget, rem_balance, rem_pct, cost_since_set) = balance.values();
+                let attributed_turns = match balance {
+                    crate::quotas::balances::Balance::Estimate { turns, .. } => turns,
+                    _ => 0,
+                };
                 let avg_cost = if attributed_turns > 0 {
-                    session_cost / attributed_turns as f64
+                    cost_since_set / attributed_turns as f64
                 } else {
                     0.0
                 };
-
-                let maybe_budget = crate::quotas::cliproxy::get_user_configured_budget_at(
-                    &acc.prefix,
-                    snap.config_path.as_deref(),
-                );
-                let (_, rem_balance, rem_pct, cost_since_set) =
-                    crate::quotas::cliproxy::calculate_api_key_balance_at(
-                        &acc.prefix,
-                        session_cost,
-                        snap.agent_session.session_id.as_deref(),
-                        snap.config_path.as_deref(),
-                    );
 
                 let is_editing = snap.is_editing_balance
                     && snap
@@ -2297,9 +2269,11 @@ pub fn render_screen_tabbed(
                     let right = if rem <= 0.0 {
                         format!("{BOLD}{coral}[SALDO AGOTADO]{RESET} {text_dim}[editar]{RESET}")
                     } else if width < 42 {
-                        format!("{BOLD}{pool_color}${rem:.2}{RESET} {text_dim}[editar]{RESET}")
+                        format!("{BOLD}{pool_color}~${rem:.2}{RESET} {text_dim}[editar]{RESET}")
                     } else {
-                        format!("{BOLD}{pool_color}${rem:.2} disp{RESET} {text_dim}[editar]{RESET}")
+                        format!(
+                            "{BOLD}{pool_color}~${rem:.2} disp{RESET} {text_dim}[editar]{RESET}"
+                        )
                     };
 
                     lines.push(draw_row(&left, &right, width));
@@ -2308,7 +2282,7 @@ pub fn render_screen_tabbed(
                     if is_in_use || cost_since_set > 0.0 {
                         let row2_left = if rem <= 0.0 {
                             format!(
-                                "  {BOLD}{coral}[AGOTADO]{RESET} {text_dim}sesi\u{00f3}n: ${:.3}{RESET}",
+                                "  {BOLD}{coral}[AGOTADO]{RESET} {text_dim}cuenta: ${:.3}{RESET}",
                                 cost_since_set
                             )
                         } else if avg_cost > 0.0 && width >= 44 {
@@ -2319,7 +2293,7 @@ pub fn render_screen_tabbed(
                                 format!("~{count}")
                             };
                             format!(
-                                "  {text_dim}sesi\u{00f3}n:{RESET} {BOLD}{text_primary}${:.3}{RESET} {text_dim}\u{00b7} ${:.3}/req \u{00b7} {count_str} reqs disp{RESET}",
+                                "  {text_dim}cuenta:{RESET} {BOLD}{text_primary}${:.3}{RESET} {text_dim}\u{00b7} ${:.3}/req \u{00b7} {count_str} reqs disp{RESET}",
                                 cost_since_set, avg_cost
                             )
                         } else if avg_cost > 0.0 {
@@ -2330,12 +2304,12 @@ pub fn render_screen_tabbed(
                                 format!("~{count}")
                             };
                             format!(
-                                "  {text_dim}sesi\u{00f3}n:{RESET} ${:.3} {text_dim}\u{00b7} {count_str} reqs{RESET}",
+                                "  {text_dim}cuenta:{RESET} ${:.3} {text_dim}\u{00b7} {count_str} reqs{RESET}",
                                 cost_since_set
                             )
                         } else {
                             format!(
-                                "  {text_dim}sesi\u{00f3}n:{RESET} {BOLD}{text_primary}${:.3}{RESET}",
+                                "  {text_dim}cuenta:{RESET} {BOLD}{text_primary}${:.3}{RESET}",
                                 cost_since_set
                             )
                         };
@@ -2344,7 +2318,10 @@ pub fn render_screen_tabbed(
                 } else {
                     let glyph = format!("{text_muted}\u{25cb}{RESET}");
                     let left = format!("{glyph} {text_muted}{}{RESET}", acc.prefix);
-                    let right = format!("{mint}[definir saldo]{RESET}");
+                    let right = format!(
+                        "{mint}[{}]{RESET}",
+                        balance.notice().unwrap_or("definir saldo")
+                    );
                     lines.push(draw_row(&left, &right, width));
                 }
 

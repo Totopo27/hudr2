@@ -376,6 +376,7 @@ impl OrchestratorProfile {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TelemetrySnapshot {
+    pub balances: crate::quotas::balances::Balances,
     pub project_dir: String,
     pub agent_session: AgentSession,
     pub engram: EngramTelemetry,
@@ -399,6 +400,16 @@ pub struct TelemetrySnapshot {
     pub sound_mode: crate::sound::SoundMode,
     pub tabbed_view: bool,
     pub config_path: Option<std::path::PathBuf>,
+}
+
+impl TelemetrySnapshot {
+    pub fn balance(&self, prefix: &str) -> crate::quotas::balances::Balance {
+        self.balances
+            .get(&prefix.to_ascii_lowercase())
+            .or_else(|| self.balances.get(""))
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

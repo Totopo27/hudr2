@@ -279,14 +279,26 @@ pub fn save_account_budget(
     baseline_cost: f64,
     session_id: Option<String>,
 ) -> Result<(), String> {
-    let mut payload = if let Ok(existing_bytes) = crate::paths::read_config_bytes(path)
-        && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&existing_bytes)
-    {
-        Value::Object(map)
+    let entry = amount
+        .map(|amt| json!({"budget":amt,"baseline_cost":baseline_cost,"session_id":session_id}));
+    write_budget_entry(path, prefix, entry)
+}
+
+fn write_budget_entry(path: &Path, prefix: &str, entry: Option<Value>) -> Result<(), String> {
+    let mut payload = if path.exists() {
+        let bytes = crate::paths::read_config_bytes(path).map_err(|e| e.to_string())?;
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if !parsed.is_object()
+            || parsed
+                .get("account_budgets")
+                .is_some_and(|v| !v.is_object())
+        {
+            return Err("Invalid account budget configuration".into());
+        }
+        parsed
     } else {
         json!({})
     };
-
     let mut budgets_map = payload
         .get("account_budgets")
         .and_then(Value::as_object)
@@ -294,12 +306,7 @@ pub fn save_account_budget(
         .unwrap_or_default();
 
     budgets_map.retain(|k, _| !k.eq_ignore_ascii_case(prefix));
-    if let Some(amt) = amount {
-        let entry = json!({
-            "budget": amt,
-            "baseline_cost": baseline_cost,
-            "session_id": session_id,
-        });
+    if let Some(entry) = entry {
         budgets_map.insert(prefix.to_string(), entry);
     }
 
@@ -418,6 +425,10 @@ impl AppState {
             s.snapshot.check_updates = cfg.check_updates;
             s.snapshot.sound_mode = cfg.sound_mode;
             s.snapshot.tabbed_view = cfg.tabbed;
+            s.snapshot.balances = crate::quotas::balances::read_balances(
+                p,
+                &crate::paths::resolve_opencode_db_path(),
+            );
         }
         s.snapshot.config_path = config_path.clone();
         s.config_path = config_path;
@@ -755,28 +766,25 @@ impl AppState {
     pub fn commit_balance(&mut self) {
         if let Some(ref pfx) = self.editing_balance_prefix.clone() {
             let clean = self.balance_input_buffer.trim().trim_start_matches('$');
-            let parsed = clean.parse::<f64>().ok().filter(|&v| v > 0.0);
+            let parsed = clean
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            if !clean.is_empty() && parsed.is_none() {
+                self.set_flash_notice(Some("Importe no válido".into()), 3000);
+                return;
+            }
             let cfg_path = self
                 .config_path
                 .clone()
                 .unwrap_or_else(crate::paths::resolve_hudr2_config_path);
-            let current_cost = self
-                .snapshot
-                .accounts
-                .iter()
-                .find(|account| account.prefix.eq_ignore_ascii_case(pfx))
-                .map(|account| {
-                    crate::quotas::api_account_attributed_usage_in_dir(
-                        account,
-                        &self.snapshot.agent_session,
-                        &self.snapshot.panes,
-                        &self.snapshot.project_dir,
-                    )
-                    .0
-                })
-                .unwrap_or(0.0);
-            let current_sid = self.snapshot.agent_session.session_id.clone();
-            let _ = save_account_budget(&cfg_path, pfx, parsed, current_cost, current_sid);
+            let db = crate::paths::resolve_opencode_db_path();
+            let entry = parsed.map(|budget| json!({"budget":budget,"confirmed_at_ms":chrono::Utc::now().timestamp_millis(),"usage_db":db}));
+            if let Err(e) = write_budget_entry(&cfg_path, pfx, entry) {
+                self.set_flash_notice(Some(format!("No se guardó el saldo: {e}")), 3000);
+                return;
+            }
+            self.snapshot.balances = crate::quotas::balances::read_balances(&cfg_path, &db);
 
             if let Some(val) = parsed {
                 self.set_flash_notice(Some(format!("Saldo para {pfx}: ${val:.2}")), 3000);

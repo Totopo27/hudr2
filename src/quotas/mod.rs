@@ -4,5 +4,6 @@
 //! del ciclo de vida general y de la interfaz de usuario.
 
 pub mod cliproxy;
+pub mod balances;
 
 pub use cliproxy::*;
