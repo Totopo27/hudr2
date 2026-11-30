@@ -195,11 +195,15 @@ pub fn estimate_tokens_cost(
         if m.contains("claude-3-opus") || m == "opus" || m.contains("claude-opus-3") {
             // Claude 3 Opus oficial real: $15 / $75 / $1.50 / $18.75
             (15.0, 75.0, 1.50, 18.75)
+        } else if m.rsplit('/').next() == Some("claude-opus-5-5") {
+            // Standard Claude API, assuming 5-minute writes for untyped cache tokens.
+            // https://platform.claude.com/docs/en/about-claude/pricing
+            (4.00, 20.00, 0.20, 5.00)
         } else if m.contains("haiku") {
             // Claude 3 / 3.5 Haiku: $0.80 / $4.00 / $0.08 / $1.00
             (0.80, 4.00, 0.08, 1.00)
         } else if m.contains("sonnet") || m.contains("claude") {
-            // Claude 3.5 / 3.7 Sonnet (y perfiles orquestados como claude-opus-5-5): $3.00 / $15.00 / $0.30 / $3.75
+            // Legacy Sonnet-tier fallback for other Claude models.
             (3.00, 15.00, 0.30, 3.75)
         } else if m.contains("deepseek") || m.contains("deep-seek") {
             if m.contains("r1") || m.contains("reasoner") {
@@ -276,9 +280,13 @@ mod tests {
         let opus_cost = estimate_tokens_cost("claude-3-opus", 1_000_000, 1_000_000, 0, 0);
         assert!((opus_cost - 90.0).abs() < 0.001);
 
-        // Perfiles orquestados como claude-opus-5-5 mapean a tarifas Sonnet ($3 + $15 = $18)
+        // Opus 5.5 standard input and output are $4 and $20 per million.
         let proxy_opus5_cost = estimate_tokens_cost("claude-opus-5-5", 1_000_000, 1_000_000, 0, 0);
-        assert!((proxy_opus5_cost - 18.0).abs() < 0.001);
+        assert!((proxy_opus5_cost - 24.0).abs() < 0.001);
+        let first = estimate_tokens_cost("claude-opus-5-5", 4, 752, 0, 61_491);
+        let second = estimate_tokens_cost("cliproxy/example/claude-opus-5-5", 2, 859, 61_491, 809);
+        assert!((first - 0.322511).abs() < 1e-9);
+        assert!((second - 0.0335312).abs() < 1e-9);
 
         // Claude Sonnet: 100k out = $1.50, 10k cache read = $0.003
         let sonnet_cost = estimate_tokens_cost("claude-3-5-sonnet", 0, 100_000, 10_000, 0);

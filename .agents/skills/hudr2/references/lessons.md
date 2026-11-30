@@ -1,5 +1,7 @@
 # HUDR2 Lessons (Self-Learning Log)
 
+- 2026-11-29 · API pricing · Claude Opus 5.5 was falling back to Sonnet rates. With standard pricing and five-minute cache writes, the two recorded token profiles cost $0.3560422 rather than $0.2762553 (test: `test_estimate_tokens_cost_various_models`).
+
 Append one entry per non-obvious finding or bugfix. Mirror durable findings in Engram (`project: "hudr2"`).
 Format: `- YYYY-MM-DD · <area> · <symptom> → <cause> → <fix> (test: <test_name>)`
 

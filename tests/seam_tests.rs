@@ -7541,15 +7541,15 @@ api-keys:
             102,
             json!({"input":4,"output":103,"reasoning":65,"cache":{"write":54997}}),
         );
-        check(1.22122925);
+        check(1.151639);
         // A child may declare its proxy in providerID or in the qualified model route.
         for (provider, model, cost, expected) in [
-            (Some("cpamc"), "tavoclaude/claude", 0.10, 1.12122925),
-            (None, "cpamc/tavoclaude/claude", 0.01, 1.11122925),
-            (Some("CpAmC"), "CPaMc/tavoclaude/claude", 0.02, 1.09122925),
-            (None, "CLIPROXY/tavoclaude/claude", 0.03, 1.06122925),
-            (Some("other"), "cpamc/tavoclaude/claude", 8.0, 1.06122925),
-            (None, "tavoclaude/claude", 8.0, 1.06122925),
+            (Some("cpamc"), "tavoclaude/claude", 0.10, 1.051639),
+            (None, "cpamc/tavoclaude/claude", 0.01, 1.041639),
+            (Some("CpAmC"), "CPaMc/tavoclaude/claude", 0.02, 1.021639),
+            (None, "CLIPROXY/tavoclaude/claude", 0.03, 0.991639),
+            (Some("other"), "cpamc/tavoclaude/claude", 8.0, 0.991639),
+            (None, "tavoclaude/claude", 8.0, 0.991639),
         ] {
             let data = json!({"providerID":provider,"modelID":model,"cost":cost,"time":{"completed":102}});
             conn.execute("INSERT INTO session_message(session_id,type,time_updated,data) VALUES('A-child','assistant',102,?)", [data.to_string()]).unwrap();
@@ -7563,13 +7563,13 @@ api-keys:
             103,
             json!({"input":4,"output":82,"reasoning":26,"cache":{"write":55116}}),
         );
-        check(0.941683);
+        check(0.872244);
         insert("B", "claude-opus-5-5", 8.0, 104, json!(null));
-        check(0.941683);
+        check(0.872244);
         insert("B-child", "tavoclaude/claude", 0.05, 105, json!(null));
         insert("B-child-other", "foreign/claude", 1.0, 106, json!(null));
-        check(0.891683);
-        check(0.891683);
+        check(0.822244);
+        check(0.822244);
     }
 
     #[test]
