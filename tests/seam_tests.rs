@@ -3876,7 +3876,7 @@ mod tests {
             "cuenta50 sigue nueva"
         );
 
-        // 3. Comando 'r' (selectivo): de 50 cuentas solo debe consultar cuenta04 (activa), cuenta12 (vencida) y cuenta50 (nueva)
+        // A selective sweep must not wake an expired or unfetched inactive account.
         let mut active = HashSet::new();
         active.insert("cuenta04".to_string());
         let selected_r =
@@ -3884,8 +3884,8 @@ mod tests {
         let prefixes_r: Vec<&str> = selected_r.iter().map(|a| a.prefix.as_str()).collect();
         assert_eq!(
             prefixes_r,
-            vec!["cuenta04", "cuenta12", "cuenta50"],
-            "En modo 'r' con 50 cuentas solo deben consultarse activa + vencida + nueva, con activa en idx 0"
+            vec!["cuenta04"],
+            "Only the selected session is eligible; cache expiry does not authorize network traffic"
         );
 
         // 4. Comando 'a' (auditar todas): selecciona las 50 pero poniendo cuenta04 en idx 0
@@ -7755,6 +7755,242 @@ api-keys:
     }
 
     #[test]
+    fn test_orquestadores_friendly_keyed_profiles_match_complete_aliases() {
+        use hudr2::models::{AgentSession, OrchestratorStatus};
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".gentle-ai");
+        std::fs::create_dir(&dir).unwrap();
+        let aliases = [
+            ("gentle-orchestrator-gianni", "gianniclaude"),
+            ("gentle-orchestrator-clas", "clasclaude"),
+            ("gentle-orchestrator-codex", "tavocodex"),
+            ("fleet-tavo", "tavoclaude"),
+        ];
+        let mut config = serde_json::json!({"profiles":{}});
+        for (_, key) in aliases {
+            config["profiles"][key] = serde_json::json!({"orchestrator":{"model":format!("{key}/model")}});
+        }
+        std::fs::write(dir.join("profiles.json"), config.to_string()).unwrap();
+        for (agent, key) in aliases {
+            let session = AgentSession { session_id: Some("root".into()), agent: agent.into(), agent_status: "working".into(), ..Default::default() };
+            let profiles = hudr2::orchestrators::discover_orchestrators(tmp.path().to_str().unwrap(), &[], &session, &[]);
+            let working: Vec<_> = profiles.iter().filter(|p| p.status == OrchestratorStatus::Working).map(|p| p.display_name()).collect();
+            assert_eq!(working, [key], "{agent}");
+        }
+    }
+
+    #[test]
+    fn test_orquestadores_compound_identity_does_not_activate_aliases() {
+        use hudr2::models::{AgentSession, HerdrPane, OrchestratorStatus, SubagentInvocation};
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        std::fs::create_dir(tmp.path().join(".gentle-ai")).unwrap();
+        let config = serde_json::json!({"profiles":{
+            "fleet-codex":{"orchestrator":{"model":"tavocodex/gpt"}},
+            "fleet-giandex":{"orchestrator":{"model":"giannicodex/gpt"}},
+            "fleet-codex-giandex":{"orchestrator":{"model":"giannicodex/gpt"}}
+        }});
+        std::fs::write(tmp.path().join(".gentle-ai/profiles.json"), config.to_string()).unwrap();
+        let session = AgentSession { session_id: Some("root".into()), agent: "Gentle-Orchestrator-Codex-Giandex".into(), agent_status: "idle".into(), subagent_invocations: vec![SubagentInvocation { status: "working".into(), ..Default::default() }], ..Default::default() };
+        let pane = HerdrPane { cwd: Some(cwd.into()), agent_status: Some("working".into()), terminal_title: Some(format!("OpenCode | {}", session.agent)), ..Default::default() };
+        for panes in [vec![], vec![pane.clone()], vec![pane, HerdrPane { cwd: Some(cwd.into()), agent_status: Some("working".into()), tokens: [("profile".into(), "fleet-giandex".into())].into(), ..Default::default() }]] {
+            let profiles = hudr2::orchestrators::discover_orchestrators(cwd, &[], &session, &panes);
+            let mut active: Vec<_> = profiles.iter().filter(|p| p.status == OrchestratorStatus::Working).map(|p| p.display_name()).collect();
+            active.sort_unstable();
+            assert_eq!(active, if panes.len() == 2 { vec!["codex-giandex", "giandex"] } else { vec!["codex-giandex"] });
+        }
+    }
+
+    #[test]
+    fn test_model_quota_session_child_identity_and_resumed_work() {
+        use hudr2::models::AgentSession;
+        let mut payload = serde_json::json!({"data": [
+            {"id":"root", "agent":"Gentle-Orchestrator-Openai",
+             "model":{"providerID":"openai","id":"gpt-6.1-sol"},
+             "location":{"directory":"D:/quota-fixture"}, "time":{"created":10,"updated":30,"idle":30}},
+            {"id":"child", "parentID":"root", "agent":"gentle-ai-explore",
+             "model":{"providerID":"openai","id":"gpt-5.6-sol"},
+             "location":{"directory":"D:/quota-fixture"}, "time":{"created":20,"busy":40,"idle":25}},
+            {"id":"foreign", "agent":"gentle-orchestrator-codex",
+             "location":{"directory":"D:/quota-fixture"}, "time":{"created":50,"updated":99,"busy":99}}
+        ]});
+        let mut session = AgentSession {
+            session_id: Some("child".into()),
+            ..Default::default()
+        };
+        hudr2::opencode::apply_api_session_telemetry(
+            &mut session,
+            "D:/quota-fixture",
+            &[],
+            &payload,
+        );
+        assert_eq!(session.session_id.as_deref(), Some("root"));
+        assert_eq!(session.agent, "Gentle-Orchestrator-Openai");
+        assert_eq!(session.subagent_invocations.len(), 1);
+        assert_eq!(session.subagent_invocations[0].status, "working");
+        assert_eq!(session.subagent_invocations[0].finished_at, None);
+        payload["data"][1]["time"]["idle"] = serde_json::json!(45);
+        hudr2::opencode::apply_api_session_telemetry(
+            &mut session,
+            "D:/quota-fixture",
+            &[],
+            &payload,
+        );
+        assert_eq!(session.subagent_invocations[0].status, "idle");
+        assert_eq!(session.subagent_invocations[0].finished_at, Some(45));
+    }
+
+    #[test]
+    fn test_model_quota_session_runtime_override_transitions() {
+        use hudr2::models::{AgentSession, OrchestratorStatus};
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, provider, root_model, child_model, child_label, agent) in [
+            ("openai", "openai", "gpt-6.1-sol", "gpt-5.6-sol", "5.6-sol", "gentle-orchestrator-openai"),
+            ("openai", "openai", "gpt-6.1-sol", "gpt-5.6-sol", "5.6-sol", "Gentle-Orchestrator"),
+            (
+                "custom",
+                "custom-provider",
+                "custom-root-v2",
+                "custom-child-v3",
+                "custom-child-v3",
+                "gentle-orchestrator-custom",
+            ),
+        ] {
+            let profile_name = format!("fleet-{name}");
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = tmp.path().to_str().unwrap();
+            std::fs::create_dir(tmp.path().join(".gentle-ai")).unwrap();
+            std::fs::write(
+                tmp.path().join(".gentle-ai/profiles.json"),
+                serde_json::json!({
+                    "default":"fleet-codex", "profiles":{
+                        (profile_name.clone()):{
+                            "orchestrator":{"model":format!("{provider}/{root_model}")},
+                            "agents":{
+                                "gentle-ai-explore":{"model":"zenwarp/deepseek-v4.1-flash-free"},
+                                "gentle-ai-worker":{"model":"zenwarp/deepseek-v4.1-flash-free"}
+                            }
+                        },
+                        "fleet-codex":{"orchestrator":{"model":"tavocodex/gpt-6.2-astra"},
+                            "agents":{"gentle-ai-explore":{"model":"openai/gpt-5.6-sol"}}}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let payload = serde_json::json!({"data":[
+                {"id":"root","agent":agent,
+                 "model":{"providerID":provider,"id":root_model},
+                 "location":{"directory":cwd},"time":{"created":10,"idle":30}},
+                {"id":"child","parentID":"root","agent":"gentle-ai-explore",
+                 "model":{"providerID":provider,"id":child_model},
+                 "location":{"directory":cwd},"time":{"created":20,"busy":40},
+                 "tokens":{"input":500,"output":50},"cost":0.42}
+            ]});
+            let config_before = std::fs::read(tmp.path().join(".gentle-ai/profiles.json")).unwrap();
+            let mut state = AppState::new();
+            state.collapsed_cards[5] = false;
+            state.snapshot.project_dir = cwd.into();
+            state.snapshot.agent_session = AgentSession {
+                session_id: Some("root".into()),
+                ..Default::default()
+            };
+            hudr2::opencode::apply_api_session_telemetry(
+                &mut state.snapshot.agent_session,
+                cwd,
+                &[],
+                &payload,
+            );
+            for phase in ["working", "finished", "absent"] {
+                if phase == "finished" {
+                    let child = &mut state.snapshot.agent_session.subagent_invocations[0];
+                    child.status = "idle".into();
+                    child.finished_at = Some(45);
+                } else if phase == "absent" {
+                    state.snapshot.agent_session.subagent_invocations.clear();
+                }
+                state.snapshot.orchestrators = hudr2::orchestrators::discover_orchestrators(
+                    cwd,
+                    &[],
+                    &state.snapshot.agent_session,
+                    &[],
+                );
+                let selected = state
+                    .snapshot
+                    .orchestrators
+                    .iter()
+                    .find(|p| p.name == profile_name)
+                    .unwrap();
+                assert_eq!(
+                    selected.status,
+                    if phase == "working" {
+                        OrchestratorStatus::Working
+                    } else {
+                        OrchestratorStatus::Idle
+                    }
+                );
+                let foreign = state
+                    .snapshot
+                    .orchestrators
+                    .iter_mut()
+                    .find(|p| p.name == "fleet-codex")
+                    .unwrap();
+                assert_eq!(
+                    foreign.status,
+                    OrchestratorStatus::Offline,
+                    "direct child must not activate a different fleet"
+                );
+                foreign.status = OrchestratorStatus::Working;
+                for width in [40, 54, 100] {
+                    let rendered =
+                        ui::render_screen(&state.snapshot, &state.collapsed_cards, None, width);
+                    let bounds = rendered.bounds.iter().find(|b| b.id == "pools").unwrap();
+                    let card = ui::strip_ansi(
+                        &rendered.lines[bounds.start_line..=bounds.end_line].join("\n"),
+                    );
+                    assert!(
+                        card.contains(&format!("Cuota de Modelos · {name}")),
+                        "{phase}: {card}"
+                    );
+                    assert!(
+                        card.contains("○ worker"),
+                        "unused sibling must stay inactive"
+                    );
+                    match phase {
+                        "working" => {
+                            assert!(card.contains("> orch"), "{card}");
+                            assert!(card.contains("> explore"), "{card}");
+                            assert!(card.contains(&format!("({child_label})")), "{card}");
+                            assert!(card.contains("fin activo"), "{card}");
+                        }
+                        "finished" => {
+                            assert!(card.contains("● explore"), "{card}");
+                            assert!(card.contains(&format!("({child_label})")), "{card}");
+                            assert!(card.contains("fin 00:00:45"), "{card}");
+                        }
+                        _ => {
+                            assert!(card.contains("○ explore"), "{card}");
+                            assert!(!card.contains("fin "), "{card}");
+                        }
+                    }
+                    assert!(
+                        rendered
+                            .lines
+                            .iter()
+                            .all(|line| ui::string_width(line) <= width)
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(tmp.path().join(".gentle-ai/profiles.json")).unwrap(),
+                config_before
+            );
+        }
+    }
+
+    #[test]
     fn test_zenwarp_usage_is_actor_driven_dynamic_and_route_aware() {
         use hudr2::models::AgentSession;
         let payload = serde_json::json!({ "data": [
@@ -9938,6 +10174,7 @@ api-keys:
             ("p6", "tool", r#"{"type":"tool","tool":"read","state":{"input":{"path":"src/main.rs"}}}"#),
             ("p7", "tool", r#"{"type":"tool","tool":"apply_patch","state":{"input":{"filePath":"./src\\a.rs"}}}"#),
             ("p8", "tool", r#"{"type":"tool","tool":"bash"}"#),
+            ("px", "tool", r#"{"type":"tool","tool":"execute","state":{"metadata":{"toolCalls":[{"tool":"engram.mem_save","status":"completed"},{"tool":"grep","status":"completed"},{"tool":"write","status":"pending"}]}}}"#),
             ("p9", "step-finish", r#"{"type":"step-finish","name":"done","tokens":{"input":100,"output":20}}"#),
         ];
         for (idx, (pid, ptype, pdata)) in parts.iter().enumerate() {
@@ -9959,9 +10196,9 @@ api-keys:
         }
         clear_message_stats_cache();
 
-        assert_eq!(oc.tool_total, 8, "No debe duplicar message+part ni contar file/step-finish");
-        assert_eq!(oc.tool_engram, 2, "mem_read y mem_write deben contar como Engram");
-        assert_eq!(oc.tool_reads, 1, "Solo 'read' cuenta como lectura (no mem_read/todoread/thread)");
+        assert_eq!(oc.tool_total, 10, "Count completed inner calls instead of the wrapper");
+        assert_eq!(oc.tool_engram, 3, "Include the recorded inner Engram call");
+        assert_eq!(oc.tool_reads, 2, "Include the recorded inner grep");
         assert_eq!(oc.tool_writes, 1, "Solo 'apply_patch' cuenta como escritura (no mem_write/todowrite)");
         assert_eq!(oc.tool_bash, 1);
         assert_eq!(oc.attributed_changes.files_count, 1);

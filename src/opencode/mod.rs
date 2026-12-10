@@ -26,10 +26,7 @@ use crate::paths::resolve_opencode_db_path;
 use rusqlite::{Connection, OpenFlags};
 use session::{extract_tool_path, recent_alive_sessions};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 struct MessageStatsCacheEntry {
@@ -51,11 +48,6 @@ struct MessageStatsCacheEntry {
 static MESSAGE_STATS_CACHE: LazyLock<Mutex<HashMap<String, MessageStatsCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static API_SESSION_CACHE: LazyLock<Mutex<Option<(Instant, serde_json::Value)>>> =
-    LazyLock::new(|| Mutex::new(None));
-
-const API_SESSION_MAX_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
-
 pub fn clear_message_stats_cache() {
     if let Ok(mut guard) = MESSAGE_STATS_CACHE.lock() {
         guard.clear();
@@ -67,6 +59,13 @@ pub fn apply_api_session_telemetry(
     target_dir: &str,
     accounts_list: &[AccountQuota],
     payload: &serde_json::Value,
+) {
+    apply_api_session_with_db(session, target_dir, accounts_list, payload, None);
+}
+
+fn apply_api_session_with_db(
+    session: &mut AgentSession, target_dir: &str, accounts_list: &[AccountQuota],
+    payload: &serde_json::Value, conn: Option<&Connection>,
 ) {
     let Some(items) = payload.get("data").and_then(serde_json::Value::as_array) else {
         return;
@@ -82,6 +81,27 @@ pub fn apply_api_session_telemetry(
                     .is_some_and(|directory| crate::paths::normalize_path(directory) == norm_target)
         })
     });
+    // A pane can point at a child. Follow only its ancestry, never another root.
+    let requested_root = requested_root.and_then(|mut item| {
+        let mut visited = HashSet::new();
+        while let Some(parent_id) = item
+            .get("parentID")
+            .or_else(|| item.get("parent_id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            if !visited.insert(parent_id) {
+                return None;
+            }
+            item = items.iter().find(|candidate| {
+                candidate.get("id").and_then(serde_json::Value::as_str) == Some(parent_id)
+                    && candidate
+                        .pointer("/location/directory")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|dir| crate::paths::normalize_path(dir) == norm_target)
+            })?;
+        }
+        Some(item)
+    });
     let root = requested_root.or_else(|| {
         items
             .iter()
@@ -91,8 +111,14 @@ pub fn apply_api_session_telemetry(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 crate::paths::normalize_path(directory) == norm_target
-                    && item.get("parentID").is_none()
-                    && item.get("parent_id").is_none()
+                    && item
+                        .get("parentID")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none()
+                    && item
+                        .get("parent_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none()
             })
             .max_by_key(|item| {
                 item.pointer("/time/updated")
@@ -109,6 +135,19 @@ pub fn apply_api_session_telemetry(
     };
 
     let session_changed = session.session_id.as_deref() != Some(root_id);
+    if session_changed {
+        // A child's cumulative values are never a fallback for its parent.
+        session.tokens_input = 0;
+        session.tokens_output = 0;
+        session.active_turn_tokens = 0;
+        session.cost = 0.0;
+        if let Some(db) = conn {
+            if let Some(record) = session::query_one(db, "WHERE id = ?", [root_id]) {
+                record.apply_to(session);
+            }
+            collect_message_stats(db, root_id, None, session);
+        }
+    }
     session.session_id = Some(root_id.to_string());
     if let Some(agent) = root.get("agent").and_then(serde_json::Value::as_str) {
         session.agent = agent.to_string();
@@ -134,7 +173,7 @@ pub fn apply_api_session_telemetry(
         session.local_prefix = extract_prefix(&session.agent, &session.model, &known_prefixes);
     }
     if let Some(api_cost) = root.get("cost").and_then(serde_json::Value::as_f64)
-        && (api_cost > 0.0 || session.cost <= 0.0 || session_changed)
+        && (api_cost > 0.0 || session.cost <= 0.0)
     {
         session.cost = api_cost;
     }
@@ -233,14 +272,25 @@ pub fn apply_api_session_telemetry(
         let started_at = item
             .pointer("/time/created")
             .and_then(serde_json::Value::as_i64);
+        let busy_at = item
+            .pointer("/time/busy")
+            .and_then(serde_json::Value::as_i64);
         let finished_at = item
             .pointer("/time/idle")
-            .or_else(|| item.pointer("/time/archived"))
-            .and_then(serde_json::Value::as_i64);
+            .and_then(serde_json::Value::as_i64)
+            .into_iter()
+            .chain(
+                item.pointer("/time/archived")
+                    .and_then(serde_json::Value::as_i64),
+            )
+            .max()
+            .filter(|end| busy_at.is_none_or(|busy| *end >= busy));
         let status = if finished_at.is_some() {
             "idle"
-        } else {
+        } else if busy_at.is_some() {
             "working"
+        } else {
+            "unknown"
         };
 
         session.subagent_invocations.push(SubagentInvocation {
@@ -285,71 +335,6 @@ fn qualified_runtime_model(provider: &str, model_id: &str) -> String {
     } else {
         format!("{provider}/{model_id}")
     }
-}
-
-fn run_command_stdout(mut command: Command, timeout: Duration) -> Option<String> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let output_handle = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout
-            .take(API_SESSION_MAX_STDOUT_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()
-            .map(|_| bytes)
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(_) => break None,
-        }
-    };
-
-    let bytes = output_handle.join().ok().flatten()?;
-    let status = status?;
-    if !status.success() || bytes.len() as u64 > API_SESSION_MAX_STDOUT_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn read_api_sessions() -> Option<serde_json::Value> {
-    if let Ok(guard) = API_SESSION_CACHE.lock()
-        && let Some((captured_at, value)) = guard.as_ref()
-        && captured_at.elapsed() < Duration::from_millis(750)
-    {
-        return Some(value.clone());
-    }
-
-    let mut command = Command::new("opencode");
-    command.args(["api", "get", "/api/session"]);
-    let output = run_command_stdout(command, Duration::from_millis(1500))?;
-    let value = serde_json::from_str::<serde_json::Value>(&output).ok()?;
-    if let Ok(mut guard) = API_SESSION_CACHE.lock() {
-        *guard = Some((Instant::now(), value.clone()));
-    }
-    Some(value)
 }
 
 pub fn read_opencode_session(
@@ -543,11 +528,29 @@ pub fn read_opencode_session(
         collect_message_stats(&conn, session_id, target_time_updated, &mut session);
     }
 
-    if let Some(payload) = read_api_sessions() {
-        apply_api_session_telemetry(&mut session, target_dir, accounts_list, &payload);
+    if let Some(payload) = session::local_fleet(&conn, target_dir, session.session_id.as_deref()) {
+        apply_api_session_with_db(&mut session, target_dir, accounts_list, &payload, Some(&conn));
+        collect_fleet_tool_stats(&conn, &mut session);
     }
 
     session
+}
+
+// The pane may have supplied a child's counters before the API resolved its root.
+// Aggregate counters only; costs, tokens and file attribution are root metrics.
+fn collect_fleet_tool_stats(conn: &Connection, session: &mut AgentSession) {
+    let Some(root) = session.session_id.as_deref() else { return };
+    let mut seen = HashSet::from([root]);
+    for child in &session.subagent_invocations {
+        if child.session_id.is_empty() || !seen.insert(&child.session_id) { continue; }
+        let mut stats = AgentSession { model: child.model.clone(), ..Default::default() };
+        collect_message_stats(conn, &child.session_id, None, &mut stats);
+        session.tool_total += stats.tool_total;
+        session.tool_reads += stats.tool_reads;
+        session.tool_writes += stats.tool_writes;
+        session.tool_bash += stats.tool_bash;
+        session.tool_engram += stats.tool_engram;
+    }
 }
 
 fn parse_tokens_from_value(val: &serde_json::Value) -> Option<i64> {
@@ -596,6 +599,23 @@ fn is_tool_type(t: &str) -> bool {
 }
 
 fn record_tool_item(tool_name: &str, item: &serde_json::Value, acc: &mut ToolStatsAcc) {
+    if tool_name == "execute"
+        && let Some(calls) = item.pointer("/state/metadata/toolCalls").and_then(|c| c.as_array())
+    {
+        let before = acc.total;
+        for call in calls {
+            if call.get("status").and_then(|s| s.as_str()) == Some("completed")
+                && let Some(name) = call.get("tool").and_then(|s| s.as_str())
+            {
+                record_tool_leaf(name, call, acc);
+            }
+        }
+        if acc.total != before { return; }
+    }
+    record_tool_leaf(tool_name, item, acc);
+}
+
+fn record_tool_leaf(tool_name: &str, item: &serde_json::Value, acc: &mut ToolStatsAcc) {
     if tool_name.trim().is_empty() {
         return;
     }
@@ -1063,40 +1083,30 @@ fn collect_message_stats(
 }
 
 #[cfg(test)]
-mod api_command_tests {
-    use super::run_command_stdout;
-    use std::io::{self, Write};
-    use std::process::Command;
-    use std::time::Duration;
+mod fleet_tests {
 
     #[test]
-    fn drains_large_child_stdout_before_waiting_for_exit() {
-        const CHILD_ENV: &str = "HUDR2_TEST_LARGE_STDOUT_CHILD";
-        const PAYLOAD_BYTES: usize = 1024 * 1024;
-
-        if std::env::var_os(CHILD_ENV).is_some() {
-            let payload = vec![b'x'; PAYLOAD_BYTES];
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&payload).unwrap();
-            stdout.flush().unwrap();
-            std::process::exit(0);
+    fn fleet_tools_follow_selected_root_without_counting_foreign_sessions() {
+        use super::*;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE session_message(session_id TEXT, type TEXT, data TEXT);").unwrap();
+        for (id, tool) in [("fleet-root", "read"), ("fleet-child", "execute"), ("fleet-other", "bash")] {
+            let item = serde_json::json!({"type":"tool", "name":tool, "state":{"metadata":{"toolCalls":[{"tool":"engram.mem_save","status":"completed"}]}}});
+            let data = serde_json::json!({"content":[item]});
+            conn.execute("INSERT INTO session_message VALUES (?, 'assistant', ?)", rusqlite::params![id, data.to_string()]).unwrap();
         }
-
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "opencode::api_command_tests::drains_large_child_stdout_before_waiting_for_exit",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1");
-
-        let output = run_command_stdout(command, Duration::from_secs(5))
-            .expect("large child stdout must be drained without a pipe deadlock");
-        assert!(
-            output.len() >= PAYLOAD_BYTES,
-            "expected at least {PAYLOAD_BYTES} bytes, got {}",
-            output.len()
-        );
+        let mut session = AgentSession { session_id: Some("fleet-child".into()), tool_total: 99, tokens_input: 9999, cost: 9.0, ..Default::default() };
+        let data = serde_json::json!({"tokens":{"input":25,"output":5},"cost":0.11});
+        conn.execute("INSERT INTO session_message VALUES ('fleet-root', 'assistant', ?)", [data.to_string()]).unwrap();
+        let payload = serde_json::json!({"data":[
+            {"id":"fleet-root","location":{"directory":"D:/fleet"}},
+            {"id":"fleet-child","parentID":"fleet-root","location":{"directory":"D:/fleet"}}
+        ]});
+        apply_api_session_with_db(&mut session, "D:/fleet", &[], &payload, Some(&conn));
+        collect_fleet_tool_stats(&conn, &mut session);
+        assert_eq!((session.tokens_input, session.tokens_output, session.active_turn_tokens), (25, 5, 30));
+        assert!((session.cost - 0.11).abs() < 1e-6);
+        assert_eq!((session.tool_total, session.tool_reads, session.tool_engram, session.tool_bash), (2, 1, 1, 0));
     }
+
 }

@@ -1580,6 +1580,13 @@ pub fn render_screen_tabbed(
 
         // Afinidad con la sesión del espacio actual:
         let matches_session = |o: &crate::models::OrchestratorProfile| -> bool {
+            if crate::orchestrators::matches_orchestrator_agent(
+                &o.name,
+                o.display_name(),
+                &snap.agent_session.agent,
+            ) {
+                return true;
+            }
             if let Some(ref lp) = snap.agent_session.local_prefix {
                 if let Some(ref opfx) = o.prefix
                     && opfx.eq_ignore_ascii_case(lp)
@@ -1634,13 +1641,19 @@ pub fn render_screen_tabbed(
         let active_orch = snap
             .orchestrators
             .iter()
-            .find(|o| o.status == crate::models::OrchestratorStatus::Working && matches_session(o))
+            .find(|o| {
+                crate::orchestrators::matches_orchestrator_agent(
+                    &o.name,
+                    o.display_name(),
+                    &snap.agent_session.agent,
+                )
+            })
+            .or_else(|| snap.orchestrators.iter().find(|o| matches_session(o)))
             .or_else(|| {
                 snap.orchestrators
                     .iter()
                     .find(|o| o.status == crate::models::OrchestratorStatus::Working)
             })
-            .or_else(|| snap.orchestrators.iter().find(|o| matches_session(o)))
             .or_else(|| {
                 snap.orchestrators
                     .iter()
@@ -1657,6 +1670,34 @@ pub fn render_screen_tabbed(
 
             lines.push(draw_top(&pool_title, collapsed[5], width));
             if !collapsed[5] {
+                let owns_children = crate::orchestrators::matches_orchestrator_agent(
+                    &orch.name,
+                    orch.display_name(),
+                    &snap.agent_session.agent,
+                ) || (matches_session(orch)
+                    && crate::orchestrators::is_generic_orchestrator(&snap.agent_session.agent));
+                // Runtime overrides are scoped by root ancestry, not by configured account.
+                let mut effective_subagents = orch.subagents.clone();
+                if owns_children {
+                    for sub in &mut effective_subagents {
+                        if let Some(observed) = snap
+                            .agent_session
+                            .subagent_invocations
+                            .iter()
+                            .filter(|inv| {
+                                clean_subagent_role(&inv.role) == clean_subagent_role(&sub.role)
+                            })
+                            .max_by_key(|inv| {
+                                (inv.status == "working", inv.finished_at.or(inv.started_at))
+                            })
+                            && !observed.model.is_empty()
+                        {
+                            sub.model.clone_from(&observed.model);
+                            sub.model_short.clone_from(&observed.model_short);
+                            sub.prefix.clone_from(&observed.local_prefix);
+                        }
+                    }
+                }
                 struct FleetRow<'a> {
                     role_label: String,
                     _full_role: &'a str,
@@ -1672,8 +1713,16 @@ pub fn render_screen_tabbed(
                 fleet_rows.push(FleetRow {
                     role_label: "orch".to_string(),
                     _full_role: orch.name.as_str(),
-                    prefix: orch.prefix.as_deref(),
-                    model_short: &orch.model_short,
+                    prefix: if owns_children && !snap.agent_session.model.is_empty() {
+                        snap.agent_session.local_prefix.as_deref()
+                    } else {
+                        orch.prefix.as_deref()
+                    },
+                    model_short: if owns_children && !snap.agent_session.model_short.is_empty() {
+                        &snap.agent_session.model_short
+                    } else {
+                        &orch.model_short
+                    },
                     is_orch: true,
                     all_roles: vec![orch.name.as_str(), orch.display_name(), "orchestrator"],
                 });
@@ -1688,7 +1737,7 @@ pub fn render_screen_tabbed(
                 ];
                 let mut review_subs: Vec<&crate::models::SubAgentProfile> = Vec::new();
 
-                for sub in &orch.subagents {
+                for sub in &effective_subagents {
                     let r_low = sub.role.to_lowercase();
                     if review_roles
                         .iter()
@@ -1697,7 +1746,7 @@ pub fn render_screen_tabbed(
                         review_subs.push(sub);
                     } else {
                         let clean_r = clean_subagent_role(&sub.role);
-                        let pfx = sub.prefix.as_deref().or(orch.prefix.as_deref());
+                        let pfx = sub.prefix.as_deref();
                         fleet_rows.push(FleetRow {
                             role_label: clean_r,
                             _full_role: sub.role.as_str(),
@@ -1710,10 +1759,10 @@ pub fn render_screen_tabbed(
                 }
 
                 if let Some(first_rev) = review_subs.first().copied() {
-                    let first_pfx = first_rev.prefix.as_deref().or(orch.prefix.as_deref());
+                    let first_pfx = first_rev.prefix.as_deref();
                     let first_model = compact_model_label(&first_rev.model_short);
                     let is_homogeneous = review_subs.iter().all(|s| {
-                        let spfx = s.prefix.as_deref().or(orch.prefix.as_deref());
+                        let spfx = s.prefix.as_deref();
                         let pfx_match = match (first_pfx, spfx) {
                             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                             (None, None) => true,
@@ -1748,7 +1797,7 @@ pub fn render_screen_tabbed(
                     } else {
                         for sub in review_subs {
                             let clean_r = clean_subagent_role(&sub.role);
-                            let pfx = sub.prefix.as_deref().or(orch.prefix.as_deref());
+                            let pfx = sub.prefix.as_deref();
                             fleet_rows.push(FleetRow {
                                 role_label: clean_r,
                                 _full_role: sub.role.as_str(),
@@ -1764,25 +1813,24 @@ pub fn render_screen_tabbed(
                 let norm_proj = crate::paths::normalize_path(&snap.project_dir);
 
                 for row in &fleet_rows {
-                    let pfx_str = row.prefix.or(orch.prefix.as_deref()).unwrap_or("local");
+                    let pfx_str = row.prefix.unwrap_or("local");
                     let target_acc = snap
                         .accounts
                         .iter()
                         .find(|a| a.prefix.eq_ignore_ascii_case(pfx_str));
 
                     let clean_lower = row.role_label.to_lowercase();
+                    let role_hit = |agent_str: &str| {
+                        let sess_agent = agent_str.to_lowercase();
+                        let sess_clean = clean_subagent_role(&sess_agent);
+                        row.all_roles.iter().any(|&r| {
+                            let rl = r.to_lowercase();
+                            sess_agent == rl || sess_clean == rl
+                        }) || sess_agent == clean_lower
+                            || sess_clean == clean_lower
+                    };
                     let check_subagent_hit =
                         |agent_str: &str, pfx_opt: Option<&str>, model_str: &str| {
-                            let sess_agent = agent_str.to_lowercase();
-                            let sess_clean = clean_subagent_role(&sess_agent);
-                            let role_matches = row.all_roles.iter().any(|&r| {
-                                let rl = r.to_lowercase();
-                                sess_agent == rl
-                                    || sess_clean == rl
-                                    || sess_agent.contains(&rl)
-                                    || sess_clean.contains(&rl)
-                            }) || sess_agent == clean_lower
-                                || sess_clean == clean_lower;
                             let model_matches = if let Some(pfx) = row.prefix {
                                 pfx_opt
                                     .map(|lp| lp.eq_ignore_ascii_case(pfx))
@@ -1796,7 +1844,7 @@ pub fn render_screen_tabbed(
                                         .to_lowercase()
                                         .contains(&row.model_short.to_lowercase())
                             };
-                            role_matches && model_matches
+                            role_hit(agent_str) && model_matches
                         };
 
                     // Determinar estado de ejecución:
@@ -1812,52 +1860,6 @@ pub fn render_screen_tabbed(
 
                     let is_active = if row.is_orch {
                         orch.status == crate::models::OrchestratorStatus::Working
-                            && ((snap.agent_session.agent_status == "working"
-                                && (snap.agent_session.agent.eq_ignore_ascii_case(&orch.name)
-                                    || snap
-                                        .agent_session
-                                        .agent
-                                        .eq_ignore_ascii_case(orch.display_name())
-                                    || snap
-                                        .agent_session
-                                        .agent
-                                        .eq_ignore_ascii_case("orchestrator")
-                                    || snap
-                                        .agent_session
-                                        .agent
-                                        .eq_ignore_ascii_case("gentle-orchestrator")
-                                    || snap.agent_session.agent.eq_ignore_ascii_case("pi")
-                                    || snap
-                                        .agent_session
-                                        .agent
-                                        .eq_ignore_ascii_case("gentle-shell")
-                                    || (snap.agent_session.local_prefix.as_deref()
-                                        == orch.prefix.as_deref()
-                                        && snap
-                                            .agent_session
-                                            .model_short
-                                            .eq_ignore_ascii_case(&orch.model_short))))
-                                || snap.panes.iter().filter(pane_in_workspace).any(|p| {
-                                    let p_working = p.agent_status.as_deref() == Some("working")
-                                        || p.tokens.get("agent_status").map(|s| s.as_str())
-                                            == Some("working");
-                                    let hit_name = p
-                                        .agent
-                                        .as_deref()
-                                        .map(|ag| {
-                                            ag.eq_ignore_ascii_case(&orch.name)
-                                                || ag.eq_ignore_ascii_case(orch.display_name())
-                                        })
-                                        .unwrap_or(false)
-                                        || p.tokens
-                                            .get("profile")
-                                            .map(|pr| {
-                                                pr.eq_ignore_ascii_case(&orch.name)
-                                                    || pr.eq_ignore_ascii_case(orch.display_name())
-                                            })
-                                            .unwrap_or(false);
-                                    p_working && hit_name
-                                }))
                     } else {
                         let session_active = snap.agent_session.agent_status == "working"
                             && check_subagent_hit(
@@ -1888,12 +1890,7 @@ pub fn render_screen_tabbed(
 
                         let child_active =
                             snap.agent_session.subagent_invocations.iter().any(|child| {
-                                child.status == "working"
-                                    && check_subagent_hit(
-                                        &child.role,
-                                        child.local_prefix.as_deref(),
-                                        &child.model,
-                                    )
+                                child.status == "working" && owns_children && role_hit(&child.role)
                             });
 
                         session_active || pane_active || child_active
@@ -1916,11 +1913,9 @@ pub fn render_screen_tabbed(
                         && (has_distinct_active_prefix
                             || snap.agent_session.subagent_invocations.iter().any(|child| {
                                 child.status != "working"
-                                    && check_subagent_hit(
-                                        &child.role,
-                                        child.local_prefix.as_deref(),
-                                        &child.model,
-                                    )
+                                    && child.finished_at.is_some()
+                                    && owns_children
+                                    && role_hit(&child.role)
                             })
                             || (row.is_orch
                                 && orch.status == crate::models::OrchestratorStatus::Idle));
@@ -2040,17 +2035,11 @@ pub fn render_screen_tabbed(
                     lines.push(draw_row(&left, &right, width));
 
                     if !row.is_orch {
-                        for invocation in
-                            snap.agent_session
-                                .subagent_invocations
-                                .iter()
-                                .filter(|invocation| {
-                                    check_subagent_hit(
-                                        &invocation.role,
-                                        invocation.local_prefix.as_deref(),
-                                        &invocation.model,
-                                    )
-                                })
+                        for invocation in snap
+                            .agent_session
+                            .subagent_invocations
+                            .iter()
+                            .filter(|invocation| owns_children && role_hit(&invocation.role))
                         {
                             let started = format_invocation_clock(invocation.started_at);
                             let finished = if invocation.status == "working" {

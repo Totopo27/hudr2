@@ -70,8 +70,8 @@
 ## 5. `Cuota de Modelos` (`id: "pools"`, index `5`)
 - **Header:** `Cuota de Modelos · <active_orch_name> *` (scoped exclusively to the active orchestrator, fallback to `<active_acc_prefix> *` or first account), themed with active `Theme` tokens (`title_color`, `text_dim`, `text_primary`, `text_muted`, `mint`, `amber`, `coral`, `accent_secondary`; `MAGENTA` reserved for passive bullets `●`).
 - **Orchestrator Fleet Breakdown (Diseño Compacto con roles limpios y colapso rev-4r):**
-  - Identifies the active orchestrator from Card 4 `Orquestadores` (`Working` -> `Idle` -> `is_default` -> first profile).
-  - Inspects only the subagents and orchestrator models configured for that specific orchestrator profile (from Gentle AI `~/.pi/gentle-ai/profiles.json` and OpenCode `opencode.json`). Never mixes subagents from other orchestrators.
+   - Selected session identity takes precedence over unrelated working, idle, default, or first profiles, including when only a direct child is working.
+   - Inventory comes from the selected configured fleet. Direct children of its root can override each configured role's displayed model/account without modifying configuration; unscoped panes still require role and account/model affinity. The orchestrator row shares Card 4's fleet status.
   - Runtime-only observations (including ZenWarp actors) never create extra inventory rows; a model appears only when it belongs to the selected configured fleet.
   - Role simplification: Shortens role identifiers cleanly via `clean_subagent_role` (`orch`, `worker`, `fix`, `explore`, `verify`, `deep-rsch`, `news-rsch`, `judge-a`, `judge-b`, `ui-design`, `rev-risk`, `rev-read`, `rev-rel`, `rev-res`) padded safely via `pad_to_width` so long labels never overflow narrow panes.
   - Review consolidation: Collapses review lenses into `rev-4r` **only when homogeneous** in account prefix and compact model; heterogeneous reviewers render as separate `rev-risk`/`rev-read`/etc. rows so distinct accounts/models remain visible.
@@ -80,7 +80,7 @@
      - `>` in accent color (`ACCENT_SECONDARY`) + bright bold text (`BOLD TEXT_PRIMARY`) for the active working model/agent (`Working`).
      - `●` in purple (`MAGENTA`) + `theme.text_primary` for finished child sessions or distinct-prefix runtime activity (subagents sharing the orchestrator's prefix require explicit invocation evidence and otherwise stay `○`; pane activity is scoped by `cwd`). Each child row formats real epoch timestamps (`>= 86_400`) in `chrono::Local` wall-clock time.
      - `○` in gray (`TEXT_DIM`) + gray text (`TEXT_MUTED`) for inactive / unused components in this session.
-     - Each observed OpenCode child session adds a compact detail row with local start/end clocks and its own attributable dollar/token consumption; a running child shows `fin activo`.
+      - Each observed OpenCode child session adds a compact detail row with local start/end clocks and its own attributable dollar/token consumption; a running child shows `fin activo`. Only explicit completion timestamps show a finished child; a later busy timestamp supersedes an older idle timestamp. Disappearance is not completion.
   - Quota and Balance Projections:
     - For OAuth accounts (Antigravity): evaluates the subagent/orchestrator's own model family pool via `evaluate_account_for_sovereign_model` (`theme.coral` `<= 15%`, `theme.amber` `<= 50%`, `theme.mint` `> 50%`) with inline gauge and `%` remaining (`5h` and `Wk`).
     - For API key and subscription accounts (Claude, Codex): renders session cost or balance remaining (`$XX.XX disp` / `$X.XX sesión`) with financial traffic-light thresholds (`CORAL` `<= 8%`, `AMBER` `<= 20%`, `MINT` `> 20%`).
@@ -122,6 +122,7 @@
 
 ## 9. `Herramientas` & `MCP` (`id: "tools"` & `id: "mcp"`, index `9` & `10`)
 - `Herramientas` is index `9` (key `9`).
+- OpenCode counts cumulative calls for the selected root and its observed direct children, including finished children. An `execute` with completed `state.metadata.toolCalls` counts those calls instead of the wrapper; source text is never execution evidence.
 - `MCP` is index `10` (toggleable via mouse click).
 - **`Herramientas · <total> llamadas`:** Unified OpenCode/Pi tool classification (`classify_tool_name`, `message`/`part` dedup, non-tool JSON exclusion); renders `@ <reads> lecturas` / `lect`, `@ <writes> escritu` / `escr`, width-protected `mem: <engram>`, and optional Row 2 with `$ <bash> cmds`, `<N> otros`, and `subagentes: <N>` (`subag: <N>` at `< 38`).
 - **`MCP · <N> configurados` (· `<M> deshabilitado(s)` cuando aplica; `conf`/`off` en anchos `< 52`):** Lists deduplicated MCP servers (project `opencode.json` before `OPENCODE_CONFIG_DIR`; V2 `mcp.servers` before V1 legacy) with their real state: `● <name> [<tipo>·<scope>]` where `scope` is `proj` (archivo del proyecto), `global` (config de usuario) or `agente` (Pi / Gentle Shell), or `Sin servidores MCP configurados` when empty. The row preserves the right control (`[apagar]`/`[encender]`, `[off]`/`[on]` at `< 36`, `sin interruptor`/`fijo` for `AgentHost`). A row click emits `toggle_mcp`, edits only the effective (last) control field preserving CRLF/LF and key order, and displays `flash_notice` globally when `Integraciones` is off-tab; existing MCP configs are watched for external edits.
@@ -149,3 +150,4 @@
     - `Avisos  Alertas sonoras` with clickable `[x] campana` / `[x] nativo` / `[ ] silencio` (`action_type: Some("cycle_sound_mode")`), using locked stdout writes for BEL output.
     - `Updates Check online` with clickable `[x] activo (3h)` / `[ ] apagado` (`action_type: Some("toggle_check_updates")`, key `u`; `[x] 3h`/`[ ] off` at `< 36` cols), controlling online version checks.
   - State persisted atomically in `hudr2.json` via capped `read_config_bytes` (`{"collapsed": [...], "hidden": [...], "theme": "...", "sidebar_name": "...", "check_updates": true, "sound_mode": "bell", "tabbed": true}`, removing cleared `theme`/`sidebar_name`/`name`/`title` keys and loading object `account_budgets` cleanly).
+- **Orchestrator identity:** A named root or pane profile matches its complete identity. A working child of `gentle-orchestrator-codex-giandex` does not activate separate `giandex` or `tavocodex` rows. A second independently identified working pane may activate its own row.

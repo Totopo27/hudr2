@@ -172,6 +172,92 @@ pub fn session_select_columns(conn: &Connection, table: &str) -> String {
     )
 }
 
+/// Project only the selected root and its direct children into the shared telemetry decoder.
+/// Missing clocks stay NULL: neither a recent update nor an absent row proves completion.
+pub(super) fn local_fleet(
+    conn: &Connection,
+    directory: &str,
+    selected: Option<&str>,
+) -> Option<serde_json::Value> {
+    let table = resolve_session_table_name(conn);
+    let mut schema = conn.prepare(&format!("PRAGMA table_info({table})")).ok()?;
+    let fields: std::collections::HashSet<String> = schema
+        .query_map([], |r| r.get(1))
+        .ok()?
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if !["id", "directory", "parent_id"]
+        .iter()
+        .all(|k| fields.contains(*k))
+    {
+        return None;
+    }
+    let dir = crate::paths::normalize_path(directory);
+    if dir.is_empty() {
+        return None;
+    }
+    let col = |k: &'static str| if fields.contains(k) { k } else { "NULL" };
+    // Follow the pane's ancestry by primary key; never follow a cycle or cross workspaces.
+    let lookup = format!("SELECT parent_id,directory FROM {table} WHERE id=?");
+    let mut stmt = conn.prepare(&lookup).ok()?;
+    let mut root = selected.map(str::to_owned);
+    let mut visited = std::collections::HashSet::new();
+    while let Some(id) = root.as_deref() {
+        let record = stmt.query_row([id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+        });
+        match record {
+            Ok((parent, path))
+                if crate::paths::normalize_path(&path) == dir && visited.insert(id.to_owned()) =>
+            {
+                if parent.is_none() {
+                    break;
+                }
+                root = parent;
+            }
+            _ => {
+                root = None;
+                break;
+            }
+        }
+    }
+    let root = root.or_else(|| {
+        let sql = format!("SELECT id,directory FROM {table} WHERE parent_id IS NULL ORDER BY COALESCE({}, {}, 0) DESC", col("time_updated"), col("time_created"));
+        let mut roots = conn.prepare(&sql).ok()?;
+        roots.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).ok()?.flatten()
+            .find(|(_, path)| crate::paths::normalize_path(path) == dir).map(|(id,_)| id)
+    })?;
+    let cols = session_select_columns(conn, table);
+    let clocks = [
+        "time_created",
+        "time_busy",
+        "time_idle",
+        "tokens_reasoning",
+        "tokens_cache_read",
+        "tokens_cache_write",
+    ]
+    .map(col)
+    .join(",");
+    let sql = format!(
+        "SELECT {cols},parent_id,{clocks} FROM {table} WHERE id=?1 OR parent_id=?1 ORDER BY id"
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let rows = stmt.query_map([root], |row| {
+        let mut rec = DbSessionRecord::from_row(row)?;
+        hydrate_session_from_messages(conn, table, &mut rec);
+        let model = rec.model.map(|raw| match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(obj) if obj.is_object() => obj,
+            Ok(serde_json::Value::String(s)) => serde_json::json!({"id":s}),
+            _ => serde_json::json!({"id":raw}),
+        });
+        let number = |idx| row.get::<_,Option<i64>>(idx);
+        Ok(serde_json::json!({"id":rec.id,"parentID":row.get::<_,Option<String>>(10)?,"location":{"directory":rec.directory},"agent":rec.agent,"model":model,"cost":rec.cost,
+            "time":{"created":number(11)?,"updated":rec.time_updated,"busy":number(12)?,"idle":number(13)?,"archived":rec.time_archived.filter(|ts| *ts != 0)},
+            "tokens":{"input":rec.tokens_input,"output":rec.tokens_output,"reasoning":number(14)?,"cache":{"read":number(15)?,"write":number(16)?}}}))
+    }).ok()?.collect::<Result<Vec<_>,_>>().ok()?;
+    Some(serde_json::json!({"data":rows}))
+}
+
 /// Empareja las tablas de mensajes y partes correspondientes a la tabla de sesiones activa.
 /// Evita leer tablas huérfanas `session_message`/`session_part` cuando la sesión activa vive en `session`.
 pub fn paired_message_and_part_tables(
@@ -323,7 +409,7 @@ pub fn hydrate_session_from_messages(
 }
 
 /// Ejecuta `SELECT <columnas> FROM <table> <where_clause>` y devuelve la primera fila.
-fn query_one<P: rusqlite::Params>(
+pub(super) fn query_one<P: rusqlite::Params>(
     conn: &Connection,
     where_clause: &str,
     params: P,

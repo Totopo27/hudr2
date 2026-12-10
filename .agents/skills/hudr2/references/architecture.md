@@ -5,7 +5,7 @@
 | File | Responsibility |
 | :--- | :--- |
 | [`src/main.rs`](../../../src/main.rs) | CLI parser (`--once`, `--pane`, `--cwd`, `--config`, `--help`), SGR button-only mouse guard (`\x1b[?1000h\x1b[?1006h`), `notify` 300ms debounced filesystem watcher, Herdr IPC subscriber hookup, and reactive `mpsc` event loop. |
-| [`src/app.rs`](../../../src/app.rs) | Orchestrates `refresh_all` (parallel `spawn_blocking` tasks for session, git, engram, tree, MCP, ecosystem + `quotas_cache.json` hydration), `PartialEq` snapshot diffing, state-driven `force_refresh_with_notify` (active-first 0s, 3s staggered background + yellow-zone candidate pre-warming + live progress notices), non-blocking `sync_integrations_action_with_notify`, session release, and critical account migration. |
+| [`src/app.rs`](../../../src/app.rs) | Orchestrates local telemetry and quota cache hydration. Automatic quota sweeps select only the current session account and its working children; stale inactive accounts keep their cached values, even under quota pressure. Press `a` for a full quota audit. Session release and migration remain explicit actions. |
 | [`src/models.rs`](../../../src/models.rs) | Data structures (`TelemetrySnapshot`, `AgentSession`, `AccountQuota`, `QuotaPool`, `GitTelemetry`, `GitFileChange`, `EngramTelemetry`, `HandoffSummary`, `ProjectTreeData`, `McpServer`, `EcosystemTelemetry`, `HerdrPane`). All derive `Clone, Debug, PartialEq`. |
 | [`src/state.rs`](../../../src/state.rs) | `AppState` (`snapshot`, `collapsed_cards`, `hidden_cards`, `card_bounds`, `scroll_offset`, `flash_notice`, `selected_diff_file`, `needs_redraw`), atomic config persistence (`load_config` / `save_config`), and mouse hit-testing (`handle_mouse_click`). |
 | [`src/ui.rs`](../../../src/ui.rs) | Pure ANSI renderer (`render_screen` / `render_screen_with_diff`), width-safe primitives (`strip_ansi`, `string_width`, `truncate_to_width`, `draw_top`, `draw_row`, `draw_divider`, `draw_bottom`), and all 9 cards + footer. |
@@ -58,7 +58,7 @@
    - Resolves `opencode.db` by max `mtime` across `opencode.db`, `opencode.db-wal`, and `opencode.db-shm`.
    - Pairs modern Drizzle tables (`session` + `message` + `part`, OpenCode 1.19+) cleanly when coexisting with legacy `session_v2` + `session_message` + `session_part`, hydrating `agent`, `model` (`providerID` + `modelID`), `tokens_input`, `tokens_output`, and `cost` from `message.data` / `part.data` JSON when `session` lacks SQL columns.
    - Message token/tool/file-change stats are cached by `(session_id, time_updated)` to avoid rescanning JSON blobs when idle.
-   - A bounded `opencode api get /api/session` read supplements the root session with direct child sessions (`parentID`). Each child contributes its own role, account/model, cost, tokens, and created/idle timestamps; configured profiles and historical prefixes are not execution evidence.
+   - Session refreshes read the local SQLite database in read-only mode. `parent_id` links the selected root to its direct children; busy, idle and archive timestamps determine their state. Missing activity clocks mean unknown, not finished. Refreshing this telemetry never starts the OpenCode CLI and is independent of quota refreshes.
 
 ---
 

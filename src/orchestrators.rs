@@ -541,25 +541,33 @@ fn subagent_matches_actor(
     }
 }
 
-fn match_boundary(haystack: &str, needle: &str) -> bool {
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        let abs_pos = start + pos;
-        let before_ok = abs_pos == 0 || {
-            let prev = haystack[..abs_pos].chars().next_back().unwrap();
-            !prev.is_alphanumeric()
-        };
-        let after_pos = abs_pos + needle.len();
-        let after_ok = after_pos == haystack.len() || {
-            let next = haystack[after_pos..].chars().next().unwrap();
-            !next.is_alphanumeric()
-        };
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs_pos + needle.len().max(1);
-    }
-    false
+pub(crate) fn is_generic_orchestrator(agent: &str) -> bool {
+    ["orchestrator", "gentle-orchestrator", "pi", "gentle-shell"]
+        .iter().any(|alias| agent.eq_ignore_ascii_case(alias))
+}
+
+pub(crate) fn matches_orchestrator_agent(name: &str, display: &str, agent: &str) -> bool {
+    let agent = agent.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    let canonical = |value: &str| {
+        value
+            .strip_prefix("fleet-")
+            .or_else(|| value.strip_prefix("gentle-orchestrator-"))
+            .unwrap_or(value)
+            .to_string()
+    };
+    let identity = canonical(&agent);
+    // These are complete legacy identities, not words to search for in a title.
+    let friendly = match identity.as_str() {
+        "gianni" => "gianniclaude",
+        "clas" => "clasclaude",
+        "codex" => "tavocodex",
+        "tavo" => "tavoclaude",
+        _ => "",
+    };
+    !agent.is_empty()
+        && (identity == canonical(&name) || agent.eq_ignore_ascii_case(display)
+            || (!friendly.is_empty() && name == friendly))
 }
 
 /// Determina si un perfil de orquestador est├í Working, Idle o Offline,
@@ -576,8 +584,7 @@ fn resolve_orchestrator_status(
     panes: &[HerdrPane],
     target_dir: &str,
 ) -> OrchestratorStatus {
-    let name_low = profile_name.to_lowercase();
-    let disp_low = display_name.to_lowercase();
+    let matches_identity = |identity: &str| matches_orchestrator_agent(profile_name, display_name, identity);
     let norm_target = crate::paths::normalize_path(target_dir);
 
     // 1. Coincidencia directa con panes de Herdr del MISMO workspace (fuente de verdad)
@@ -593,24 +600,15 @@ fn resolve_orchestrator_status(
         let pane_prof = p.tokens.get("profile").map(|s| s.as_str());
         let pane_agent = p.agent.as_deref();
         let pane_title = p.terminal_title.as_deref().unwrap_or("");
-        let hit = pane_prof
-            .map(|pr| {
-                pr.eq_ignore_ascii_case(profile_name)
-                    || pr.eq_ignore_ascii_case(display_name)
-                    || match_boundary(&pr.to_lowercase(), &name_low)
-                    || match_boundary(&pr.to_lowercase(), &disp_low)
-            })
-            .unwrap_or(false)
-            || pane_agent
-                .map(|ag| {
-                    ag.eq_ignore_ascii_case(profile_name)
-                        || ag.eq_ignore_ascii_case(display_name)
-                        || match_boundary(&ag.to_lowercase(), &name_low)
-                        || match_boundary(&ag.to_lowercase(), &disp_low)
-                })
-                .unwrap_or(false)
-            || match_boundary(&pane_title.to_lowercase(), &name_low)
-            || match_boundary(&pane_title.to_lowercase(), &disp_low);
+        let hit = if let Some(profile) = pane_prof.filter(|s| !s.is_empty()) {
+            matches_identity(profile)
+        } else if let Some(agent) = pane_agent.filter(|s| s.to_ascii_lowercase().starts_with("gentle-orchestrator-") || s.to_ascii_lowercase().starts_with("fleet-")) {
+            matches_identity(agent)
+        } else {
+            pane_agent.is_some_and(matches_identity) || pane_title
+                .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .any(matches_identity)
+        };
 
         if hit {
             if p.agent_status.as_deref() == Some("working") {
@@ -621,26 +619,9 @@ fn resolve_orchestrator_status(
     }
 
     // 2. Coincidencia directa de la sesi├│n activa con el orquestador mismo
-    let sess_low = active_session.agent.to_lowercase();
+    let is_orch_name = matches_identity(&active_session.agent);
 
-    let is_orch_name = sess_low == name_low
-        || sess_low == disp_low
-        || match_boundary(&sess_low, &name_low)
-        || match_boundary(&sess_low, &disp_low)
-        || (disp_low == "tavocodex"
-            && (match_boundary(&sess_low, "codex") || sess_low == "gentle-orchestrator-codex"))
-        || (disp_low == "tavoclaude"
-            && (sess_low == "gentle-orchestrator" || match_boundary(&sess_low, "tavo")))
-        || (disp_low == "gianniclaude" && match_boundary(&sess_low, "gianni"))
-        || (disp_low == "clasclaude" && match_boundary(&sess_low, "clas"));
-
-    let is_generic_orch = active_session.agent.eq_ignore_ascii_case("orchestrator")
-        || active_session
-            .agent
-            .eq_ignore_ascii_case("gentle-orchestrator")
-        || active_session.agent.eq_ignore_ascii_case("pi")
-        || active_session.agent.eq_ignore_ascii_case("gentle-shell")
-        || active_session.agent.to_lowercase().contains("orchestrator");
+    let is_generic_orch = is_generic_orchestrator(&active_session.agent);
 
     let orch_model_match = if let Some(pfx) = prefix_opt {
         active_session
@@ -657,21 +638,23 @@ fn resolve_orchestrator_status(
 
     let direct_orch_match = is_orch_name || (is_generic_orch && orch_model_match);
 
-    // 3. Coincidencia estricta con subagentes configurados en este perfil
+    // Bound children belong to their root; legacy unbound actors require strict affinity.
     let active_subagent_invocation_working = active_session
         .subagent_invocations
         .iter()
-        .filter(|inv| inv.status.eq_ignore_ascii_case("working"))
         .any(|inv| {
-            subagents.iter().any(|sub| {
-                subagent_matches_actor(
-                    sub,
-                    &inv.role,
-                    inv.local_prefix.as_deref(),
-                    &inv.model,
-                    &inv.model_short,
-                )
-            })
+            inv.status.eq_ignore_ascii_case("working")
+                && (direct_orch_match
+                    || (active_session.session_id.is_none()
+                        && subagents.iter().any(|sub| {
+                            subagent_matches_actor(
+                                sub,
+                                &inv.role,
+                                inv.local_prefix.as_deref(),
+                                &inv.model,
+                                &inv.model_short,
+                            )
+                        })))
         });
     if active_subagent_invocation_working {
         return OrchestratorStatus::Working;

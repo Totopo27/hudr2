@@ -214,10 +214,27 @@ impl Drop for FetchGuard {
     }
 }
 
+// Prefer an observed account route over the inferred agent-name prefix. In
+// particular, a direct provider route must not wake a similarly named proxy.
+fn quota_route(model: &str, prefix: Option<&str>) -> Option<String> {
+    let route = crate::opencode::normalize_model_str(model);
+    route.split_once('/').map(|(account, _)| account).or(prefix)
+        .filter(|p| !p.is_empty()).map(str::to_lowercase)
+}
+
+fn fleet_quota_routes(session: &crate::models::AgentSession) -> (Option<String>, std::collections::HashSet<String>) {
+    let root = quota_route(&session.model, session.local_prefix.as_deref());
+    let children = session.subagent_invocations.iter()
+        .filter(|child| child.status == "working" && child.finished_at.is_none())
+        .filter_map(|child| quota_route(&child.model, child.local_prefix.as_deref()))
+        .collect();
+    (root, children)
+}
+
 /// Selecciona y ordena las cuentas a consultar según prioridad de estado:
 /// - Prioridad 0: cuenta activa del espacio actual (`local_prefix`) -> consulta inmediata (`0s`).
-/// - Prioridad 1: cuentas activas en otros paneles (`active_prefixes`).
-/// - Prioridad 2: cuentas inactivas (en `force_all` todas salvo cooldown 429; en modo selectivo solo nuevas/vencidas).
+/// - Priority 1: accounts used by working children of the selected session.
+/// - Priority 2: inactive accounts, only during an explicit full audit outside cooldown.
 pub fn select_accounts_for_refresh(
     accounts: &[AccountQuota],
     local_prefix: Option<&str>,
@@ -243,15 +260,7 @@ pub fn select_accounts_for_refresh(
                 2
             };
 
-            let include = if tier <= 1 {
-                true
-            } else if rate_limited {
-                false
-            } else if force_all {
-                true
-            } else {
-                quotas::needs_refresh(acc)
-            };
+            let include = tier <= 1 || (force_all && !rate_limited);
 
             include.then(|| (tier, acc.clone()))
         })
@@ -392,10 +401,11 @@ pub async fn force_refresh_with_notify(
 
     let (accounts, local_prefix, active_prefixes, cache_path) = {
         let state = app_state.read().await;
+        let (local, children) = fleet_quota_routes(&state.snapshot.agent_session);
         (
             state.snapshot.accounts.clone(),
-            state.snapshot.agent_session.local_prefix.clone(),
-            state.snapshot.agent_session.all_active_prefixes.clone(),
+            local,
+            children,
             state
                 .config_path
                 .as_deref()
@@ -426,7 +436,6 @@ pub async fn force_refresh_with_notify(
     let total = target_accounts.len();
     let mut calls_made = 0usize;
     let mut halted_by_rate_limit = false;
-    let mut checked_prefixes = std::collections::HashSet::new();
 
     for (idx, mut acc) in target_accounts.into_iter().enumerate() {
         let is_active = local_prefix
@@ -462,7 +471,17 @@ pub async fn force_refresh_with_notify(
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
 
-        checked_prefixes.insert(acc.prefix.to_lowercase());
+        // Activity can change while waiting between requests. Never spend an
+        // automatic request on an account that is no longer in this fleet.
+        if !force_all {
+            let state = app_state.read().await;
+            let (root, children) = fleet_quota_routes(&state.snapshot.agent_session);
+            if !root.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&acc.prefix))
+                && !children.contains(&acc.prefix.to_lowercase())
+            {
+                continue;
+            }
+        }
         quotas::fetch_quota_for_account_with_cache(&mut acc, cache_path.as_deref()).await;
         calls_made += 1;
 
@@ -484,63 +503,6 @@ pub async fn force_refresh_with_notify(
         state.needs_redraw = true;
         drop(state);
         wake();
-    }
-
-    // Pre-calentamiento silencioso desde Zona Amarilla (`is_warning` <= 30% libre):
-    // valida hasta 3 mejores candidatas a migración para que 'x' sea instantáneo al llegar a crítico.
-    if !force_all && !halted_by_rate_limit {
-        const PREWARM_FRESH_SECS: i64 = 600;
-        const PREWARM_TARGET_READY: usize = 3;
-        const PREWARM_MAX_CHECKS: usize = 4;
-        let mut prewarm_checks = 0usize;
-
-        while prewarm_checks < PREWARM_MAX_CHECKS && !quotas::is_rate_limit_cooling_down() {
-            let next_cand = {
-                let state = app_state.read().await;
-                let active_model = state.snapshot.agent_session.effective_model().to_string();
-                select_yellow_zone_prewarm_candidates(
-                    &state.snapshot.accounts,
-                    &state.snapshot.agent_session.all_active_prefixes,
-                    &active_model,
-                    PREWARM_FRESH_SECS,
-                    PREWARM_TARGET_READY,
-                )
-                .into_iter()
-                .find(|c| !checked_prefixes.contains(&c.prefix.to_lowercase()))
-            };
-
-            let Some(mut cand) = next_cand else {
-                break;
-            };
-
-            if calls_made > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            }
-            checked_prefixes.insert(cand.prefix.to_lowercase());
-            prewarm_checks += 1;
-            calls_made += 1;
-
-            quotas::fetch_quota_for_account_with_cache(&mut cand, cache_path.as_deref()).await;
-
-            let mut state = app_state.write().await;
-            let active_model = state.snapshot.agent_session.effective_model().to_string();
-            quotas::sync_account_health_for_model(&mut cand, &active_model);
-            if let Some(existing) = state
-                .snapshot
-                .accounts
-                .iter_mut()
-                .find(|a| a.prefix == cand.prefix || a.auth_file == cand.auth_file)
-            {
-                *existing = cand;
-            }
-            state
-                .snapshot
-                .accounts
-                .sort_by(|a, b| a.prefix.cmp(&b.prefix));
-            state.needs_redraw = true;
-            drop(state);
-            wake();
-        }
     }
 
     if interactive {
@@ -916,4 +878,29 @@ pub async fn migrate_sessions_action(app_state: &Arc<RwLock<AppState>>) {
     }
 
     refresh_all(app_state).await;
+}
+
+#[cfg(test)]
+mod fleet_quota_tests {
+    use super::*;
+    use crate::models::{AgentSession, SubagentInvocation};
+
+    #[test]
+    fn fleet_quota_routes_ignore_unrelated_panes_finished_children_and_role_aliases() {
+        let child = |account: &str, status: &str| SubagentInvocation {
+            model: format!("cliproxy/{account}/model"),
+            status: status.into(),
+            ..Default::default()
+        };
+        let session = AgentSession {
+            model: "openai/model".into(),
+            local_prefix: Some("giannicodex".into()),
+            all_active_prefixes: ["unrelated".into()].into(),
+            subagent_invocations: vec![
+                child("current", "working"), child("old", "idle"), child("uncertain", "unknown"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(fleet_quota_routes(&session), (Some("openai".into()), ["current".into()].into()));
+    }
 }
